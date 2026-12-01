@@ -51,6 +51,16 @@ namespace ComputerControl
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
+        [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+        [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int len, out int ret);
         [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -286,6 +296,11 @@ namespace ComputerControl
             }
         }
 
+        // 钩子回调必须由静态字段一直引用着：如果只把方法组临时传给 SetWindowsHookEx，
+        // GC 之后回调指针可能失效，系统再触发钩子时就会直接把进程打崩（随机、与操作量相关）。
+        private static readonly Native.HookProc _mouseProc = MouseProc;
+        private static readonly Native.HookProc _keyProc = KeyProc;
+
         public static void Install()
         {
             if (_thread != null) return;
@@ -312,8 +327,8 @@ namespace ComputerControl
         {
             _threadId = Native.GetCurrentThreadId();
             IntPtr module = Native.GetModuleHandle(null);
-            _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, MouseProc, module, 0);
-            _keyHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, KeyProc, module, 0);
+            _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, module, 0);
+            _keyHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _keyProc, module, 0);
             MSG msg;
             while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
             {
@@ -1811,6 +1826,7 @@ namespace ComputerControl
                 case "probe": return Probe(args);
                 case "text": return WindowText(args);
                 case "windows": return Windows();
+                case "window.activate": return ActivateWindow(args);
                 case "watch.start": return WatchStart(args);
                 case "watch.stop": return WatchStop();
                 case "watch.status": return WatchStatus();
@@ -2491,6 +2507,26 @@ namespace ComputerControl
             else if (button == "middle") { down = Native.MOUSEEVENTF_MIDDLEDOWN; up = Native.MOUSEEVENTF_MIDDLEUP; }
             else { down = Native.MOUSEEVENTF_LEFTDOWN; up = Native.MOUSEEVENTF_LEFTUP; }
 
+            string method = (Str(a, "method") ?? "input").ToLowerInvariant();
+            IntPtr hit = Native.WindowFromPoint(new POINT { X = x, Y = y });
+            IntPtr root = hit == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hit, 2);
+            bool elevated = root != IntPtr.Zero && IsWindowElevated(root);
+
+            // 窗口消息点击：有些被输入驱动/远控过滤的窗口收不到 SendInput，可以用它兜底
+            if (method == "message" && hit != IntPtr.Zero && count == 1 && button == "left" && mods.Length == 0)
+            {
+                POINT client = new POINT { X = x, Y = y };
+                Native.ScreenToClient(hit, ref client);
+                IntPtr lparam = (IntPtr)((client.Y << 16) | (client.X & 0xFFFF));
+                Native.PostMessage(hit, 0x0201, (IntPtr)1, lparam); // WM_LBUTTONDOWN
+                Thread.Sleep(15);
+                Native.PostMessage(hit, 0x0202, IntPtr.Zero, lparam); // WM_LBUTTONUP
+                Dictionary<string, object> msgRes = new Dictionary<string, object>();
+                msgRes["x"] = x; msgRes["y"] = y; msgRes["button"] = button; msgRes["count"] = count;
+                msgRes["method"] = "message"; msgRes["elevated"] = elevated;
+                return msgRes;
+            }
+
             MoveTo(x, y);
             Thread.Sleep(30);
             PressModifiers(mods, true);
@@ -2505,6 +2541,7 @@ namespace ComputerControl
 
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["x"] = x; res["y"] = y; res["button"] = button; res["count"] = count;
+            res["elevated"] = elevated;
             return res;
         }
 
@@ -2904,6 +2941,103 @@ namespace ComputerControl
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["windows"] = list;
             return res;
+        }
+
+        /** 把标题/进程名匹配的窗口拉到前台并还原，点后面的坐标才不会被别的窗口挡住。 */
+        private object ActivateWindow(Dictionary<string, object> a)
+        {
+            string match = Str(a, "match");
+            if (string.IsNullOrEmpty(match)) throw new InvalidOperationException("window.activate 需要 match（标题或进程名的一部分）");
+            IntPtr found = IntPtr.Zero;
+            Native.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                try
+                {
+                    if (!Native.IsWindowVisible(hWnd)) return true;
+                    if (Native.GetWindowTextLength(hWnd) <= 0) return true;
+                    string title = InputLog.WindowTitle(hWnd);
+                    string exe = InputLog.ExeOf(hWnd) ?? "";
+                    string hay = title + " " + exe;
+                    if (hay.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        found = hWnd;
+                        return false;
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            if (found == IntPtr.Zero) throw new InvalidOperationException("没找到标题或进程名包含「" + match + "」的窗口");
+            if (Native.IsIconic(found)) Native.ShowWindow(found, 9); // SW_RESTORE
+            else Native.ShowWindow(found, 5); // SW_SHOW
+            uint pid;
+            uint tid = Native.GetWindowThreadProcessId(found, out pid);
+            uint self = Native.GetCurrentThreadId();
+            bool attached = false;
+            try
+            {
+                if (tid != self) attached = Native.AttachThreadInput(self, tid, true);
+                Native.SetForegroundWindow(found);
+            }
+            finally
+            {
+                if (attached) Native.AttachThreadInput(self, tid, false);
+            }
+            Thread.Sleep(120);
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["hwnd"] = found.ToInt64();
+            res["title"] = InputLog.WindowTitle(found);
+            string exeName = InputLog.ExeOf(found);
+            if (exeName != null) res["exe"] = exeName;
+            res["foreground"] = Native.GetForegroundWindow() == found;
+            res["elevated"] = IsWindowElevated(found);
+            res["selfElevated"] = IsSelfElevated();
+            return res;
+        }
+
+        private static bool IsSelfElevated()
+        {
+            try
+            {
+                IntPtr token;
+                if (!Native.OpenProcessToken(Process.GetCurrentProcess().Handle, 0x0008, out token)) return false;
+                try
+                {
+                    int elevated;
+                    int size;
+                    if (!Native.GetTokenInformation(token, 20, out elevated, 4, out size)) return false; // TokenElevation
+                    return elevated != 0;
+                }
+                finally { Native.CloseHandle(token); }
+            }
+            catch { return false; }
+        }
+
+        private static bool IsWindowElevated(IntPtr hwnd)
+        {
+            try
+            {
+                uint pid;
+                Native.GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == 0) return false;
+                IntPtr proc = Native.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+                if (proc == IntPtr.Zero) return true; // 打不开进程通常就是权限更高
+                try
+                {
+                    IntPtr token;
+                    if (!Native.OpenProcessToken(proc, 0x0008, out token)) return true;
+                    try
+                    {
+                        int elevated;
+                        int size;
+                        if (!Native.GetTokenInformation(token, 20, out elevated, 4, out size)) return true;
+                        return elevated != 0;
+                    }
+                    finally { Native.CloseHandle(token); }
+                }
+                finally { Native.CloseHandle(proc); }
+            }
+            catch { return false; }
         }
 
         // ---------- 观看 ----------
